@@ -7,6 +7,35 @@ Parameters:
   BudgetAmount:  # UPDATED:  Added a parameter for the budget amount.
     Type: Number
     Description: The total budget amount per month. Do not include dollar sign.
+  BudgetUsageTypeFilter:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      Optional. Comma-separated list of billing usage types the budget is scoped to
+      (for example USW2-MultiTurnRFT:Session-LORA-Sample-openai-reasoning-gpt-oss-20b).
+      Leave empty to budget the whole account.
+  LambdaCodeBucket:
+    Type: String
+    Description: S3 bucket holding the training-session Lambda package.
+  LambdaCodeKey:
+    Type: String
+    Description: S3 key of the training-session Lambda package (zip containing index.py).
+Mappings:
+  PriceListUsagePrefix:
+    us-east-1: { Prefix: "USE1-" }
+    us-west-2: { Prefix: "USW2-" }
+    ap-south-1: { Prefix: "APS3-" }
+Conditions:
+  HasPriceListUsagePrefix:
+    Fn::Or:
+      - !Equals [!Ref "AWS::Region", us-east-1]
+      - !Equals [!Ref "AWS::Region", us-west-2]
+      - !Equals [!Ref "AWS::Region", ap-south-1]
+  HasBudgetUsageTypeFilter:
+    Fn::Not:
+      - Fn::Equals:
+          - Fn::Join: ["", !Ref BudgetUsageTypeFilter]
+          - ""
 Resources:
   # Create a Customer Managed Key (CMK) for SNS topic encryption
   SNSEncryptionKey:
@@ -95,6 +124,7 @@ Resources:
       Value: |
         {
           "AWS::SageMaker::NotebookInstance": "Inform",
+          "AWS::SageMaker::TrainingSession": "Inform",
           "AWS::EC2::Instance": "Inform",
           "AWS::SageMaker::Domain" : "Inform",
           "AWS::OpenSearch::Domain" : "Inform",
@@ -159,6 +189,11 @@ Resources:
         BudgetLimit:
           Amount: !Ref BudgetAmount  # UPDATED:  From new parameter above
           Unit: "USD"
+        CostFilters:
+          Fn::If:
+            - HasBudgetUsageTypeFilter
+            - UsageType: !Ref BudgetUsageTypeFilter
+            - !Ref AWS::NoValue
       NotificationsWithSubscribers:
         - Notification:  # UPDATED:  New notification to send out reminder at 80% 
             ComparisonOperator: GREATER_THAN
@@ -3424,6 +3459,21 @@ Resources:
                     }
                   },
                   "InputPath": "$.Items",
+                  "ResultPath": null,
+                  "Next": "StopTaggedTrainingSessions"
+                },
+                "StopTaggedTrainingSessions": {
+                  "Comment": "SageMaker training sessions are not an AWS Config resource type and the Step Functions SDK integration does not expose their APIs yet, so a Lambda lists, tag-checks and stops them.",
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::lambda:invoke",
+                  "Parameters": {
+                    "FunctionName": "${TrainingSessionCapFunction.Arn}",
+                    "Payload": {
+                      "mode": "budget",
+                      "executionId.$": "$$.Execution.Name"
+                    }
+                  },
+                  "ResultPath": null,
                   "End": true
                 }
               }
@@ -3503,6 +3553,10 @@ Resources:
               Condition:
                 StringEquals:
                   sagemaker:ResourceTag/BudgetControlAction: 'Terminate'
+            - Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource: !GetAtt TrainingSessionCapFunction.Arn
     
         # Policy 3: SageMaker Domain management
         - PolicyName: SageMakerDomainPolicy
@@ -3683,3 +3737,116 @@ Resources:
                   Fn::GetAtt:
                     - AuditResourceInfoDefaultTag 
                     - Arn
+
+
+  # ---------------------------------------------------------------------------
+  # Per-session and per-job cap for SageMaker training sessions and RFT jobs (fast path).
+  # AWS Budgets sees spend hours after it happens, so a Budgets-triggered stop
+  # cannot catch a short session. This poller reads BillableTokenUsage from
+  # DescribeTrainingSession and DescribeJob every minute and stops a session or job as soon as it
+  # exceeds the cap carried on its own tags:
+  #   BudgetControlAction=Stop            required, otherwise Inform only
+  #   BudgetControlMaxUsd=<dollars>       cap in dollars at public list price (Price List API)
+  #   BudgetControlMaxBilledTokens=<count>      cap in billable tokens (prefill+sample+train)
+  # ---------------------------------------------------------------------------
+  TrainingSessionCapFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                "aws:SourceAccount": !Ref AWS::AccountId
+      Path: "/"
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: TrainingSessionCapPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sagemaker:ListTrainingSessions
+                  - sagemaker:DescribeTrainingSession
+                  - sagemaker:ListJobs
+                  - sagemaker:DescribeJob
+                  - sagemaker:ListTags
+                Resource: "*"
+              - Effect: Allow
+                Action: sagemaker:StopJob
+                Resource: !Sub arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:job/*
+                Condition:
+                  StringEquals:
+                    sagemaker:ResourceTag/BudgetControlAction: ['Terminate', 'Stop']
+              - Effect: Allow
+                Action: sagemaker:StopTrainingSession
+                Resource: !Sub arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:training-session/*
+                Condition:
+                  StringEquals:
+                    sagemaker:ResourceTag/BudgetControlAction: ['Terminate', 'Stop']
+              - Effect: Allow
+                Action: pricing:GetProducts
+                Resource: "*"
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource:
+                  - !GetAtt AuditResouceInfoActionStatus.Arn
+                  - !GetAtt AuditResourceInfoDefaultTag.Arn
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref awsconfigbudgetcontrolnotificationtopic
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !GetAtt SNSEncryptionKey.Arn
+
+  TrainingSessionCapFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W89
+            reason: Calls public AWS APIs only; no VPC resources are accessed.
+          - id: W92
+            reason: Invoked once a minute by a schedule; concurrency is naturally bounded.
+    Properties:
+      FunctionName: aws-budget-control-training-session-cap
+      Description: Stops SageMaker training sessions and RFT jobs whose billed tokens exceed the cap on their tags
+      Handler: index.lambda_handler
+      Runtime: python3.13
+      Timeout: 120
+      MemorySize: 256
+      Role: !GetAtt TrainingSessionCapFunctionRole.Arn
+      Environment:
+        Variables:
+          USAGE_PREFIX: !If [HasPriceListUsagePrefix, !FindInMap [PriceListUsagePrefix, !Ref "AWS::Region", Prefix], ""]
+          AUDIT_TABLE: !Ref AuditResouceInfoActionStatus
+          TRACK_TABLE: !Ref AuditResourceInfoDefaultTag
+          NOTIFY_TOPIC_ARN: !Ref awsconfigbudgetcontrolnotificationtopic
+      Code:
+        S3Bucket: !Ref LambdaCodeBucket
+        S3Key: !Ref LambdaCodeKey
+  TrainingSessionCapSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Evaluate SageMaker training session and RFT job caps every minute
+      ScheduleExpression: rate(1 minute)
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt TrainingSessionCapFunction.Arn
+          Id: TrainingSessionCap
+
+  TrainingSessionCapSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref TrainingSessionCapFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt TrainingSessionCapSchedule.Arn
