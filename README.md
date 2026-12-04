@@ -54,6 +54,71 @@ To change the Action, the tags on the resource must be modified.  These tags can
 
 As published, the remediation action can only add the value of "Inform" to the "BudgetControlAction" tag.  If you would like to use a different default value (e.g. have your resources "Stop" by default) the solution will need to be modified.  First, you will need to modify the "awsconfigNonCompliantResourceActionlambda" role, and edit the attached "ServiceRoleDefaultPolicy" policy document.  Edit the list of valid tags to include "Stop" and/or "Terminate" as suits your needs.  Then, go to the Systems Manager console, and select the Parameter Store.  Edit the parameter "ServiceActionMappingParameter" and change the value for your resource type (e.g. "AWS::EC2::Instance" or "AWS::SageMaker::NotebookInstance") from "Inform" to "Stop" or "Terminate".  You may only use a single value here.  Once these changes are made, newly created or modified resources will have these tag values applied.  **NOTE:**  If you change the default value to "Terminate," this is a descructive and permanent action!  Only use "Terminate" on resources that you want to permanently remove when your budget is exceeded.
 
+## SageMaker training sessions and RFT jobs
+
+The solution caps the cost of each SageMaker training session and multi-turn RFT job, and stops tagged ones when the
+monthly budget is reached. A Lambda function runs every minute, reads each running session's or job's billed tokens,
+prices them at public list price, and acts on its tags.
+
+| Tag | Values | Effect |
+| --- | --- | --- |
+| `BudgetControlAction` | `Inform` (default), `Stop`, `Terminate` | `Stop` and `Terminate` both stop the session or job; nothing is deleted. `Inform` records the event in the audit table once |
+| `BudgetControlMaxUsd` | dollars, for example `25` | Act when the spend at list price reaches this amount |
+| `BudgetControlMaxBilledTokens` | a token count | Act when prefill + sample + train tokens reach this count |
+
+A session or job with neither cap tag is acted on only when the monthly budget threshold is reached. Every stop is
+written to the audit table and sent to the notification topic. A stopped job keeps the intermediate checkpoints it
+wrote, about one per step, in its checkpoint model package group, so you can resume from the newest one.
+
+### Deploying the training session function
+
+The function code is in `training_session_cap/index.py` and deploys from S3, because it is larger than an inline
+CloudFormation function allows. Package and upload it before you create the stack:
+
+```bash
+cd training_session_cap && zip ../training_session_cap.zip index.py && cd ..
+aws s3api put-object --bucket <bucket> --key budget-controls/training_session_cap.zip --body training_session_cap.zip
+```
+
+Then pass two more parameters when you create the stack:
+
+| Parameter | Meaning | Example |
+| --- | --- | --- |
+| `LambdaCodeBucket` | Bucket holding the function package | `my-deploy-bucket` |
+| `LambdaCodeKey` | Key of the package | `budget-controls/training_session_cap.zip` |
+| `BudgetUsageTypeFilter` | Optional. Scope the monthly budget to these usage types | `USW2-MultiTurnRFT:Session-LORA-Sample-openai-reasoning-gpt-oss-20b` |
+
+### Recommendations
+
+- **Set the cap at about 90% of what you can spend.** The session is stopped within a minute of crossing the cap,
+  and the step in flight still completes and is billed, so the bill can pass the cap by up to one step.
+- **Add `BudgetControlMaxBilledTokens` alongside a dollar cap** if you pay private prices, or want a cap that still
+  works when the AWS Price List can't be reached or has no list price for a newly launched model yet. In that case the
+  function sends a notice (`<name>: we couldn't get the list price for <model> (<reason>), so the dollar cap wasn't
+  checked this time. The token cap still applies.`) once per session or job.
+- **Estimate before you tag.** A `sagemaker-train` release that includes `sagemaker.train.budget` gives the
+  maximum a run can cost and a range from a short pilot, so you can choose a cap the run fits under.
+- **Tag at creation.** A session or job is checked only while it carries a cap tag. For a job, pass the tags to
+  `CreateJob`.
+
+### Limits
+
+- Spend is read from the usage counters on the session or job, which update about once a minute.
+- Prices are public list prices. Credits, discounts and private pricing are not applied, so if you pay less, your
+  bill is lower than the spend shown and a dollar cap stops early. To cap regardless of price, add
+  `BudgetControlMaxBilledTokens`.
+- Storage, data transfer, and compute outside the session or job are not counted.
+- The function covers training sessions and multi-turn RFT jobs (job category `AgentRFT`). Other job types,
+  including RLVR jobs, are not covered.
+- The monthly budget reads your AWS bill, which can lag by hours to a day. To control a single run, use the
+  per-session and per-job caps.
+- The caps are a planning and control tool that runs in your account. They are not a guarantee of your bill.
+- Like the rest of the solution, it runs in one account and one Region.
+- Dollar caps work in us-east-1, us-west-2 and ap-south-1, the Regions the Price List lookup covers. In other
+  Regions the stack still deploys, the token cap still works, and a dollar cap sends the notice above.
+- The function runs every minute, whether or not a session or job is running: about 43,200 runs a month at 256 MB.
+  Our test runs took 50 to 751 ms each, which is under $0.15 a month at list price and within the Lambda free tier.
+
 ## Auditing
 
 There are two DynamoDB tables created for the solution.  The table with "AuditResouceInfoDefaultTag" in the name contains a list of resources that are being tracked by the solution.  There is no need to update this table.  The table with "AuditResouceInfoActionStatus" in the name contains a historic list of actions taken on those resources when the Budget is consumed.  Items in this table persist until deleted by an administrator, and can be reviewed over time.
