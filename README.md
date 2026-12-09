@@ -111,7 +111,8 @@ It is important to note that the Budget Controls for AWS solution will not preve
 - Prices are public list prices. Credits, discounts and private pricing are not applied, so if you pay less, your
   bill is lower than the spend shown and a dollar cap stops early. To cap regardless of price, add
   `BudgetControlMaxBilledTokens`.
-- Storage, data transfer, and compute outside the session or job are not counted.
+- Only the tokens your training session or RFT job bills are counted. Your rollout or agent environment (for example
+  AgentCore Runtime or Lambda), judge models, checkpoint storage, data transfer and taxes are not.
 - The function covers training sessions and multi-turn RFT jobs (job category `AgentRFT`). Other job types,
   including RLVR jobs, are not covered.
 - The monthly budget reads your AWS bill, which can lag by hours to a day. To control a single run, use the
