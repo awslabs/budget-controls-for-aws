@@ -404,7 +404,6 @@ Resources:
               Service:
                 - budgets.amazonaws.com
                 - config.amazonaws.com
-                - lambda.amazonaws.com
             Action: sns:Publish
             Resource: !Ref awsconfigbudgetcontrolnotificationtopic
   awsconfigcustomlambdaServiceRole:
@@ -742,11 +741,16 @@ Resources:
                   ForAllValues:StringEquals:
                     aws:TagKeys:
                       - BudgetControlAction
-            Resource: "*"             
+            Resource:
+               - !Sub 'arn:${AWS::Partition}:sagemaker:*:${AWS::AccountId}:notebook-instance/*'
+               - !Sub 'arn:${AWS::Partition}:sagemaker:*:${AWS::AccountId}:domain/*'
+               - !Sub 'arn:${AWS::Partition}:es:*:${AWS::AccountId}:domain/*'
+               - !Sub 'arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:instance/*'
+               - !Sub 'arn:${AWS::Partition}:rds:*:${AWS::AccountId}:cluster:*'
           - Action:
                - "rds:DescribeDBClusters"
             Effect:  Allow
-            Resource: "*"
+            Resource: !Sub 'arn:${AWS::Partition}:rds:*:${AWS::AccountId}:cluster:*'
           - Action: ssm:GetParameter
             Effect: Allow
             Resource:
@@ -3528,7 +3532,6 @@ Resources:
                 - aoss:ListCollections
                 - aoss:BatchGetCollection             
                 - es:DescribeDomains
-                - rds:AddTagsToResource
               Effect: Allow
               Resource: "*"
     
@@ -3621,9 +3624,7 @@ Resources:
                 - kms:Decrypt
                 - kms:DescribeKey
                 - kms:GenerateDataKey
-              Resource: 
-                - Fn::Sub: arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*
-                - !GetAtt SNSEncryptionKey.Arn
+              Resource: !GetAtt SNSEncryptionKey.Arn
             - Effect: Allow
               Action:
                 - config:StartConfigRulesEvaluation
@@ -3792,6 +3793,7 @@ Resources:
                     sagemaker:ResourceTag/BudgetControlAction: ['Terminate', 'Stop']
               - Effect: Allow
                 Action: pricing:GetProducts
+                # The Price List API does not support resource-level permissions
                 Resource: "*"
               - Effect: Allow
                 Action: dynamodb:PutItem

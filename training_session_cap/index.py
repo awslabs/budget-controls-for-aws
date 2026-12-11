@@ -1,3 +1,16 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Stop SageMaker training sessions and AgentRFT jobs whose spend passes the cap on their tags.
 
 Runs every minute (cap mode) and from the budget state machine (budget mode). In cap mode a session or job is
@@ -59,8 +72,10 @@ def sm(operation, body):
         headers={"X-Amz-Target": f"SageMaker.{operation}", "Content-Type": "application/x-amz-json-1.1"},
     )
     SigV4Auth(CREDENTIALS, "sagemaker", REGION).add_auth(request)
+    if not request.url.startswith("https://"):
+        raise ValueError("SageMaker endpoint must use https")
     http_request = urllib.request.Request(request.url, data=request.body, headers=dict(request.headers))
-    with urllib.request.urlopen(http_request) as response:
+    with urllib.request.urlopen(http_request) as response:  # nosec B310 # nosemgrep: dynamic-urllib-use-detected
         return json.loads(response.read() or b"{}")
 
 
