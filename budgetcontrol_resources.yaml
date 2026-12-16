@@ -863,8 +863,8 @@ Resources:
                     resource_identifier = resource_id
                 elif resource_type in ['AWS::RDS::DBCluster']:
                     cluster_info = client.describe_db_clusters(Filters=[{'Name': 'db-cluster-resource-id', 'Values': [resource_id]}])
-                    resource_id = cluster_info['DBClusters'][0]['DBClusterIdentifier']
-                    resource_identifier = construct_arn(resource_type, resource_id, aws_region, aws_account_id)
+                    resource_name = cluster_info['DBClusters'][0]['DBClusterIdentifier']
+                    resource_identifier = construct_arn(resource_type, resource_name, aws_region, aws_account_id)
                 else:
                     # Construct ARN for other resource types
                     resource_identifier = construct_arn(resource_type, resource_id, aws_region, aws_account_id)    
